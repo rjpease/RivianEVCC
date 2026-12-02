@@ -11,5 +11,9 @@ services:
     volumes:
       - ./rivian_bridge/config.json:/app/config.json:ro
       - ./rivian_bridge/rivian-session.json:/app/rivian-session.json
+      - charging-state:/app/charge-state
     environment:
       - TZ=America/Los_Angeles   # adjust to your timezone
+
+volumes:
+  charging-state:

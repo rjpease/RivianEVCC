@@ -147,6 +147,8 @@ class FakeGateway:
             raise self._errors[operation]
         if operation in self._overrides:
             return self._overrides[operation]
+        if operation == 'SetChargingSchedule':
+            self.set_schedules(request['variables']['chargingSchedules'])
         if operation not in self._responses:
             raise AssertionError(f'FakeGateway has no response for {operation!r}')
         return FakeResponse(self._responses[operation])
@@ -260,6 +262,7 @@ def api(gateway, config_file, session_file):
 
     instance = RivianAPI(Config(str(config_file)), session_file=str(session_file))
     assert instance.vehicle_id == 'vehicle-id-stub'
+    gateway.set_schedules([existing_schedule(20)])
     instance.last_known_location = dict(SEEN_LOCATION)
     gateway.reset()
     return instance
@@ -320,6 +323,7 @@ def server_factory(monkeypatch, tmp_path, config_file, session_file):
 def server_module(server_factory):
     server = server_factory()
     server.rivian.last_known_location = dict(SEEN_LOCATION)
+    server.gateway.set_schedules([existing_schedule(20)])
     server.gateway.reset()
     return server
 

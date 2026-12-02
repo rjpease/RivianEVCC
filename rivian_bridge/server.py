@@ -30,7 +30,6 @@ import logging
 import sys
 import threading
 import time
-from datetime import datetime
 
 from flask import Flask, request, jsonify
 from config import Config
@@ -153,47 +152,19 @@ threading.Thread(target=_background_refresher, daemon=True).start()
 # ---------------------------------------------------------------------------
 
 def _noon_window_shifter():
-    """
-    Polls every minute. Twice per day — first tick after midnight and first
-    tick after noon — if charging is currently disabled (off-peak window),
-    re-applies the disable schedule. set_charge_amps(0) places the window at
-    18:00 before noon and 06:00 after noon, so it is always >= 6 h away.
-    Without the midnight flip, a window parked at 06:00 in the afternoon fires
-    the next morning (CB-3).
-
-    A half-day is only marked done once the window has been written (or
-    charging is active and nothing needs moving), so a failure is retried on
-    the next tick (C-027). Polling also avoids missing a trigger when the
-    system was asleep.
-    """
-    last_done = None
+    """Verify owned schedules and re-park on the first tick of each half-day."""
     while True:
         time.sleep(60)
-        now = datetime.now()
-        half_day = (now.date(), now.hour >= 12)
-        if half_day == last_done or not rivian.vehicle_id:
+        if not rivian.vehicle_id:
             continue
-        target = '6AM' if now.hour >= 12 else '6PM'
-        logger.info('Window shifter: checking if disable window needs moving to %s...', target)
-        # Hold the schedule lock across the read and the write, so an EVCC
-        # enable can't land in between and be overwritten (CH-002).
-        with _refresh_lock, rivian.schedule_lock:
-            try:
-                # A failed read would look like "disabled" to get_current_amps()
-                # and trigger a write with an empty location (E-003). Retry instead.
-                if rivian.get_schedules() is None:
-                    logger.error('Window shifter: schedule read failed — will retry')
-                    continue
-                if rivian.get_current_amps() != 0:
-                    logger.info('Window shifter: charging active — no action needed')
-                    last_done = half_day
-                elif rivian.set_charge_amps(0):
-                    logger.info('Window shifter: disable window moved to %s', target)
-                    last_done = half_day
-                else:
-                    logger.error('Window shifter: write failed — will retry')
-            except Exception as e:
-                logger.error('Window shifter failed: %s — will retry', e)
+        try:
+            checked = rivian.maintain_schedule()
+            if checked is True:
+                logger.info('Window shifter: check complete')
+            elif checked is False:
+                logger.warning('Window shifter: schedule unconfirmed — will retry')
+        except Exception:
+            logger.exception('Window shifter failed — will retry')
 
 
 threading.Thread(target=_noon_window_shifter, daemon=True).start()
@@ -300,10 +271,12 @@ def charger_enable():
     Body: plain text "true" or "false"
     EVCC sends the raw boolean value as the request body.
     """
-    if _is_stale():
-        return _stale_response()
     body = request.get_data(as_text=True).strip().lower()
+    if body not in ('true', 'false'):
+        return jsonify({'error': 'expected true or false'}), 400
     enabled = body == 'true'
+    if _is_stale() and (enabled or not rivian.vehicle_id):
+        return _stale_response()
     logger.info('charger/enable called: enabled=%s', enabled)
     try:
         ok = rivian.enable_charging(enabled)
@@ -311,7 +284,7 @@ def charger_enable():
         logger.error('enable_charging failed: %r', e)
         ok = False
     if not ok:
-        return _rivian_error('charging schedule was not written')
+        return _rivian_error('charging schedule could not be confirmed')
     return ('', 204)
 
 
@@ -322,14 +295,17 @@ def set_charger_current():
     Body: plain integer amps (e.g. "16")
     EVCC sends the raw integer value as the request body.
     """
-    if _is_stale():
-        return _stale_response()
     body = request.get_data(as_text=True).strip()
     try:
-        amps = int(float(body))
-    except ValueError:
+        number = float(body)
+        if number < 0 or not number.is_integer():
+            raise ValueError
+        amps = int(number)
+    except (ValueError, OverflowError):
         return jsonify({'error': f'Invalid current value: {body!r}'}), 400
 
+    if _is_stale() and (amps or not rivian.vehicle_id):
+        return _stale_response()
     logger.info('charger/current called: amps=%d', amps)
     try:
         ok = rivian.set_charge_amps(amps)
@@ -337,7 +313,7 @@ def set_charger_current():
         logger.error('set_charge_amps failed: %r', e)
         ok = False
     if not ok:
-        return _rivian_error('charging schedule was not written')
+        return _rivian_error('charging schedule could not be confirmed')
     return ('', 204)
 
 
@@ -345,17 +321,17 @@ def set_charger_current():
 
 @app.get('/health')
 def health():
+    schedule = rivian.schedule_health()
     return jsonify({
-        'status': 'stale' if _is_stale() else 'ok',
+        'status': 'stale' if _is_stale() else schedule['schedule_status'],
         'stale': _is_stale(),
         'soc': rivian.get_soc(),
         'evcc_status': rivian.get_evcc_status(),
         'range_km': rivian.get_range_km(),
         'rivian_charging_status': rivian.charging_status,
         'auth': rivian.auth_state,
-        'charger_enabled': (rivian.get_current_amps() >= rivian.AMPS_MIN
-                            if rivian.vehicle_id else None),
-        'charger_current_amps': rivian.get_current_amps() if rivian.vehicle_id else None,
+        'charger_status_timestamp': rivian.charger_status_timestamp,
+        **schedule,
         'last_refresh_ago_seconds': round(_data_age()),
         'stale_after_seconds': STALE_AFTER,
     })

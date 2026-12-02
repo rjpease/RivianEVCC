@@ -240,17 +240,27 @@ brew services restart evcc
 
 ## How current control works
 
-EVCC calls `POST /charger/current` with an integer amps value whenever it
-wants to adjust the charging rate (e.g. to use excess solar). The bridge
-translates this into a Rivian charging-schedule update via GraphQL:
+EVCC can set the current limit before it enables the charger. The bridge keeps the requested limit (8–48 A) and charging permission separately.
 
-| EVCC command             | Rivian schedule result                              |
-|--------------------------|-----------------------------------------------------|
-| `maxcurrent` 16A         | 24-hour all-day schedule at 16A                     |
-| `maxcurrent` 0 / disable | 1-hour off-peak window (never covers current time)  |
+| EVCC command | Bridge behavior |
+|---|---|
+| Positive `maxcurrent` while disabled | Save the rate for the next enable. Leave the vehicle schedule in place. |
+| Enable, or change rate while enabled | Permit charging from midnight for 1,440 minutes every day at the requested rate. |
+| Disable, or set current to zero | Permit one hour at 8 A each day. Before noon the bridge parks that hour at 18:00. From noon onward it parks it at 06:00. |
 
-The charger supports **8A – 48A** in any increment. EVCC will respect whatever
-`mincurrent`/`maxcurrent` you set in the loadpoint.
+Set the optional `schedule-timezone` in `config.json` to the IANA zone at the charging location (for example, `America/Chicago`). The default is the bridge host's local time. The worker checks for noon and midnight every minute. If the host or Rivian stays unavailable until the parked hour, the vehicle can charge during it.
+
+### Ownership and upgrades
+
+The first explicit enable/disable claims the sole schedule location. A current change on an already enabled all-day schedule also claims it. Start with one unambiguous schedule with coordinates. Once bound, the bridge preserves entries for other locations and refuses ambiguous matches. EVCC controls issued settings at the managed location. A driver edit that differs from those settings suspends automatic writes until a new explicit control command. An app edit that exactly matches a previously issued setting is indistinguishable from a delayed Rivian write and can be reconciled. The bridge does not restore a driver's original schedule.
+
+The writable `charge-state/` directory beside the session file holds one atomic intent record per vehicle. Compose persists it in the `charging-state` volume. Run one bridge writer per vehicle. On upgrade from a version without intent records, an existing 06:00 or 18:00 bridge-shaped window appears in health as `unmanaged_park`. **If you want charging to remain disabled, send an explicit local disable before that hour.** This verifies the location and starts automatic window maintenance. When upgrading with the old deploy script, deploy while the all-day schedule is active or issue the intended disable during the new process's verification period.
+
+### Confirmation and health
+
+A changed schedule returns HTTP 204 after Rivian replies with explicit success and a readback matches the managed entry. An already matching entry also returns 204. For a current limit staged while disabled, 204 confirms local persistence. A timeout or failed confirmation returns 502. The worker verifies the latest intent after restart, on each half-day change, and periodically between changes. An enabled/current poll that detects drift brings verification forward to the next worker tick. Plain EVCC requests have no sequence number. A retransmitted old POST arriving after a newer command is treated as a new command.
+
+`/health` exposes `desired_enabled`, `desired_amps`, the observed `charger_enabled` and `charger_current_amps`, and the vehicle's `rivian_charging_status` with its source `charger_status_timestamp`. A vehicle may be enabled while unplugged or at its charge limit. Monitor `schedule_status` for `unknown`, `pending`, `drift`, or `unmanaged_park`. `schedule_confirmed_at` records the last confirmed change and `park_window_at` is the observed parked hour, or the last confirmed deadline while reads fail. `park_window_due` indicates that the reported deadline has arrived. The existing `stale` field tracks the age of the last successful telemetry fetch.
 
 ## EVCC status codes
 

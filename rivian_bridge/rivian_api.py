@@ -7,16 +7,13 @@ import logging
 import os
 import threading
 import requests
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
+from time import monotonic
+
+from charge_state import ChargeState, StateStore, valid_location
 
 logger = logging.getLogger(__name__)
-
-
-def _valid_location(location):
-    """True if `location` is a usable {latitude, longitude} pair."""
-    return (isinstance(location, dict)
-            and location.get('latitude') is not None
-            and location.get('longitude') is not None)
 
 
 def _schedule_locked(method):
@@ -64,14 +61,15 @@ class RivianAPI:
 
         # Serialises every charging-schedule read-modify-write, so EVCC's
         # requests and the window shifter can't interleave between a read and
-        # the write that depends on it (C-007). Re-entrant because
-        # enable_charging -> set_charge_amps -> _apply_schedule nest.
+        # the write that depends on it (C-007), including durable intent updates.
         self.schedule_lock = threading.RLock()
 
-        # Location of the car's schedule, as last read from Rivian. Used when a
-        # read fails just before a write, so no schedule is ever sent with an
-        # empty location (E-003).
+        # Fallback for a successful but empty schedule read on the same vehicle.
         self.last_known_location = None
+        self.state_store = StateStore(Path(session_file).parent / 'charge-state')
+        self.charger_status_timestamp = None
+        self._check_after = 0
+        self._checked_half_day = None
 
         # Cached vehicle state (populated by refresh())
         self.charging_status = None
@@ -170,7 +168,12 @@ class RivianAPI:
         if resp.status_code != 200:
             return False
         try:
-            self.vehicle_id = resp.json()['data']['currentUser']['vehicles'][0]['id']
+            vehicle_id = resp.json()['data']['currentUser']['vehicles'][0]['id']
+            with self.schedule_lock:
+                if self.vehicle_id != vehicle_id:
+                    self.last_known_location = None
+                    self._check_after = 0
+                self.vehicle_id = vehicle_id
             logger.info('Vehicle ID: %s', self.vehicle_id)
             return True
         except (KeyError, IndexError, TypeError, ValueError) as e:
@@ -311,8 +314,10 @@ class RivianAPI:
                            'or service mode: %s', resp.text[:300])
             return False
 
-        self.charging_status = state['chargerStatus']['value']
+        status = state['chargerStatus']
         self.battery_level = state['batteryLevel']['value']
+        self.charging_status = status['value']
+        self.charger_status_timestamp = status.get('timeStamp')
 
         dte = state.get('distanceToEmpty')
         if dte:
@@ -361,125 +366,266 @@ class RivianAPI:
             )
         })
         if resp.status_code != 200:
-            logger.error('GetChargingSchedule failed: %s', resp.text)
+            logger.error('GetChargingSchedule failed: HTTP %s', resp.status_code)
             return None
-        schedules = resp.json()['data']['getVehicle']['chargingSchedules']
-        if schedules and _valid_location(schedules[0].get('location')):
+        payload = resp.json()
+        if not isinstance(payload, dict) or payload.get('errors'):
+            return None
+        schedules = ((payload.get('data') or {}).get('getVehicle') or {}).get('chargingSchedules')
+        if not isinstance(schedules, list) or not all(isinstance(s, dict) for s in schedules):
+            return None
+        for schedule in schedules:
+            # Rivian may return weekdays in another order. Compare the same
+            # set of days while retaining the other fields and other locations.
+            days = schedule.get('weekDays')
+            if not isinstance(days, list) or not all(d in self.WEEKDAYS for d in days):
+                return None
+            schedule['weekDays'] = sorted(days, key=self.WEEKDAYS.index)
+        if len(schedules) == 1 and valid_location(schedules[0].get('location')):
             self.last_known_location = dict(schedules[0]['location'])
         return schedules
 
-    @_schedule_locked
-    def get_current_amps(self):
-        """Return active schedule amperage, or 0 if charging is disabled."""
-        return self.read_current_amps() or 0
+    WEEKDAYS = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
+
+    def _amps(self, schedule):
+        if schedule is None:
+            return 0
+        if (schedule.get('enabled') is True and schedule.get('duration') == 1440
+                and set(schedule.get('weekDays') or ()) == set(self.WEEKDAYS)):
+            amps = schedule.get('amperage')
+            return amps if type(amps) is int and self.AMPS_MIN <= amps <= self.AMPS_MAX else None
+        return 0
+
+    def _snapshot(self, state):
+        """Select exactly one entry. Never adopt a different location after binding."""
+        if not self.vehicle_id:
+            raise ValueError("vehicle unavailable")
+        schedules = self.get_schedules()
+        if schedules is None:
+            raise ValueError('schedule unavailable')
+        if state:
+            matches = [s for s in schedules if s.get('location') == state.location]
+            if not schedules:
+                return schedules, None
+            if len(matches) != 1:
+                raise ValueError('managed schedule missing or ambiguous')
+            return schedules, matches[0]
+        if len(schedules) > 1:
+            raise ValueError('multiple locations or schedules before first EVCC command')
+        return schedules, schedules[0] if schedules else None
+
+    def _state(self):
+        if not self.vehicle_id:
+            raise ValueError('vehicle unavailable')
+        return self.state_store.read(self.vehicle_id)
 
     @_schedule_locked
     def read_current_amps(self):
-        """Like get_current_amps(), but None if the schedule couldn't be read,
-        so callers can tell "off" from "unknown" (CH-006)."""
-        schedules = self.get_schedules()
-        if schedules is None:
+        try:
+            state = self._state()
+            _, observed = self._snapshot(state)
+            if state and state.enabled is not None and observed != self._target(state, self.schedule_now()):
+                self._check_after = 0
+            return self._amps(observed)
+        except (ValueError, TypeError, requests.RequestException):
             return None
-        if not schedules:
-            return 0
-        s = schedules[0]
-        # A 24-hour schedule (duration=1440) means charging is enabled
-        if s.get('duration', 0) == 1440 and s.get('enabled', False):
-            return s.get('amperage', 0)
-        return 0
 
-    @_schedule_locked
-    def _apply_schedule(self, schedule):
-        """Write `schedule`. Returns True if the car now has it, else False."""
-        schedules = self.get_schedules()
-        if schedules:
-            schedule['location'] = schedules[0].get('location') or {}
-            if schedule == schedules[0]:
-                logger.info('Schedule unchanged — skipping API call')
-                return True
+    def get_current_amps(self):
+        return self.read_current_amps() or 0
 
-        # Never send a schedule without a location (E-003). Schedules are tied
-        # to a location, so one without may not restrict charging at all.
-        if not _valid_location(schedule['location']):
-            if self.last_known_location is None:
-                logger.error('Not writing charging schedule: no location from '
-                             'Rivian and none seen since startup (E-003)')
-                return False
-            logger.warning('No location from Rivian — using last known %s',
-                           self.last_known_location)
-            schedule['location'] = dict(self.last_known_location)
+    def schedule_now(self):
+        return datetime.now(self.config.schedule_timezone)
 
-        logger.info('Applying charging schedule: %s', schedule)
+    @staticmethod
+    def _park_start(now, minute):
+        start = now.replace(hour=minute // 60, minute=minute % 60, second=0, microsecond=0)
+        if now >= start + timedelta(hours=1):
+            start += timedelta(days=1)
+        return start if start.tzinfo else start.astimezone()
+
+    def _target(self, state, now):
+        return {
+            'location': state.location,
+            'enabled': True,
+            'weekDays': list(self.WEEKDAYS),
+            'amperage': state.amps if state.enabled else self.AMPS_PARK,
+            'duration': 1440 if state.enabled else 60,
+            'startTime': 0 if state.enabled else (1080 if now.hour < 12 else 360),
+        }
+
+    def _write_schedules(self, schedules):
         resp = self._post(self.GATEWAY_URL, {
-            "operationName": "SetChargingSchedule",
-            "variables": {
-                "vehicleId": self.vehicle_id,
-                "chargingSchedules": [schedule],
-            },
-            "query": (
-                "mutation SetChargingSchedule($vehicleId: String!, "
-                "$chargingSchedules: [InputChargingSchedule!]!) { "
-                "setChargingSchedules(vehicleId: $vehicleId, "
-                "chargingSchedules: $chargingSchedules) { success } }"
-            )
+            'operationName': 'SetChargingSchedule',
+            'variables': {'vehicleId': self.vehicle_id, 'chargingSchedules': schedules},
+            'query': (
+                'mutation SetChargingSchedule($vehicleId: String!, '
+                '$chargingSchedules: [InputChargingSchedule!]!) { '
+                'setChargingSchedules(vehicleId: $vehicleId, '
+                'chargingSchedules: $chargingSchedules) { success } }'
+            ),
         })
-        # GraphQL reports errors as HTTP 200 with data: null (C-002), so a 200
-        # alone does not mean the write landed.
-        ok = False
-        if resp.status_code == 200:
-            try:
-                result = (resp.json().get('data') or {}).get('setChargingSchedules')
-                ok = result is not None and result.get('success') is not False
-            except (ValueError, AttributeError):
-                ok = False
-        if ok:
-            logger.info('Charging schedule updated successfully')
-        else:
-            logger.error('SetChargingSchedule failed: %s', resp.text)
-        return ok
+        if resp.status_code != 200:
+            return False
+        body = resp.json()
+        if not isinstance(body, dict):
+            return False
+        result = (body.get('data') or {}).get('setChargingSchedules')
+        return not body.get('errors') and isinstance(result, dict) and result.get('success') is True
+
+    def _sync(self, state, schedules, observed, now, *, explicit=False, force=False):
+        target = self._target(state, now)
+        if observed != target or force:
+            if not explicit and observed not in state.issued and not (
+                    state.pending and state.baseline == ([observed] if observed else [])):
+                logger.warning('Schedule changed outside EVCC; waiting for explicit control')
+                return False
+            state.pending = True
+            if explicit:
+                state.baseline = [observed] if observed else []
+            if target not in state.issued:
+                state.issued.append(target)
+            self.state_store.save(state)  # record possible late completion before sending
+            updated = [target if entry is observed else entry for entry in schedules]
+            if observed is None:
+                updated.append(target)
+            logger.info('Requesting schedule: enabled=%s amps=%d start=%d duration=%d',
+                        state.enabled, target['amperage'], target['startTime'], target['duration'])
+            if not self._write_schedules(updated):
+                return False
+            _, readback = self._snapshot(state)
+            if readback != target:
+                return False
+        # Equality is also an explicit adoption/confirmation of an existing entry.
+        if target not in state.issued:
+            state.issued.append(target)
+        deadline = None
+        if not state.enabled:
+            deadline = self._park_start(now, target['startTime']).isoformat()
+        if state.pending or not state.confirmed_at or state.park_deadline != deadline:
+            state.confirmed_at = now.astimezone().isoformat()
+            state.pending = False
+            state.baseline = None
+            state.park_deadline = deadline
+            self.state_store.save(state)
+        return True
 
     @_schedule_locked
+    def _command(self, *, enabled=None, amps=None):
+        state = self._state()
+        self._check_after = 0
+        force = False
+        if state:
+            # Supersede an ambiguous older operation even if this read fails.
+            force = state.pending and enabled is not None and enabled != state.enabled
+            changed = ((amps is not None and amps != state.amps) or
+                       (enabled is not None and enabled != state.enabled))
+            if amps is not None:
+                state.amps = amps
+                if state.enabled is False:
+                    if changed:
+                        self.state_store.save(state)
+                    return True
+            if enabled is not None:
+                state.enabled = enabled
+            if changed:
+                state.pending = state.enabled is not None
+                self.state_store.save(state)
+        try:
+            schedules, observed = self._snapshot(state)
+        except ValueError as exc:
+            logger.warning('Cannot apply charging command: %s', exc)
+            return False
+        if state is None:
+            location = (observed or {}).get('location') or self.last_known_location
+            if not valid_location(location):
+                return False
+            current = self._amps(observed)
+            if current is None:
+                return False
+            # A current setter while disabled stages the rate without claiming
+            # or moving the driver's window. An explicit enable/disable claims it.
+            initial_enabled = enabled if enabled is not None else (True if current else None)
+            state = ChargeState(self.vehicle_id, location, initial_enabled,
+                                amps or current or self.AMPS_MIN, pending=initial_enabled is not None)
+        if state.enabled is None:
+            if not self._amps(observed):
+                self.state_store.save(state)
+                return True
+            # The driver/previous bridge may have opened the schedule since
+            # the first staged limit. EVCC can now issue only a current setter.
+            state.enabled = True
+            state.pending = True
+        return self._sync(state, schedules, observed, self.schedule_now(), explicit=True, force=force)
+
+    def enable_charging(self, enabled):
+        return self._command(enabled=enabled)
+
     def set_charge_amps(self, amps):
-        """
-        Set charging rate.
-          amps = 0        → disable charging via off-hours 1-hour window
-          amps = 8..48    → charge at that rate via 24h schedule
-        Returns True if the car now has the schedule, else False (CH-001).
-        """
         amps = int(amps)
-
         if amps == 0:
-            # Place a 1-hour window that never overlaps with current time:
-            # before noon → schedule at 18:00, after noon → schedule at 06:00
-            current_hour = datetime.now().hour
-            start_min = 18 * 60 if current_hour < 12 else 6 * 60
-            return self._apply_schedule({
-                "startTime": start_min,
-                "duration": 60,
-                "location": {},
-                "amperage": self.AMPS_PARK,
-                "enabled": True,
-                "weekDays": ["Monday", "Tuesday", "Wednesday", "Thursday",
-                             "Friday", "Saturday", "Sunday"],
-            })
-        else:
-            amps = max(self.AMPS_MIN, min(self.AMPS_MAX, amps))
-            return self._apply_schedule({
-                "startTime": 0,
-                "duration": 1440,
-                "location": {},
-                "amperage": amps,
-                "enabled": True,
-                "weekDays": ["Monday", "Tuesday", "Wednesday", "Thursday",
-                             "Friday", "Saturday", "Sunday"],
-            })
+            return self.enable_charging(False)
+        return self._command(amps=max(self.AMPS_MIN, min(self.AMPS_MAX, amps)))
 
     @_schedule_locked
-    def enable_charging(self, enabled: bool):
-        """Enable or disable charging. When enabling, EVCC will call setcurrent
-        immediately after. Returns True if the car now has the schedule."""
-        if enabled:
-            current = self.get_current_amps()
-            # Restore to at least AMPS_MIN so EVCC can ramp up
-            return self.set_charge_amps(current if current >= self.AMPS_MIN else self.AMPS_MIN)
-        return self.set_charge_amps(0)
+    def maintain_schedule(self):
+        """Return True after a successful check, None when no check is due."""
+        state = self._state()
+        now = self.schedule_now()
+        half_day = (now.date(), now.hour >= 12)
+        if self._checked_half_day == half_day and monotonic() < self._check_after:
+            return None
+        schedules, observed = self._snapshot(state)
+        if state and state.enabled is not None:
+            if not self._sync(state, schedules, observed, now):
+                self._check_after = 0
+                return False
+            if not state.enabled:
+                logger.info('Window shifter: disable window moved to %s (verified)', state.park_deadline)
+        if self._amps(observed) and (not state or state.enabled is not False):
+            # Keep the success marker understood by the previous deploy script.
+            logger.info('Window shifter: charging active in schedule')
+        self._checked_half_day = half_day
+        self._check_after = monotonic() + self.config.cache_ttl
+        return True
+
+    @_schedule_locked
+    def schedule_health(self):
+        state = None
+        amps = None
+        deadline = None
+        now = self.schedule_now()
+        try:
+            state = self._state()
+            deadline = state.park_deadline if state else None
+            _, observed = self._snapshot(state)
+            amps = self._amps(observed)
+            status = 'ok' if amps is not None else 'unknown'
+            if state and state.enabled is not None:
+                if observed != self._target(state, now):
+                    status = 'drift'
+                    self._check_after = 0
+                if state.pending:
+                    status = 'pending'
+            if (observed and observed.get('duration') == 60
+                  and observed.get('startTime') in (360, 1080)
+                  and observed.get('amperage') == self.AMPS_PARK
+                  and observed.get('enabled') is True
+                  and observed.get('weekDays') == list(self.WEEKDAYS)):
+                if not state or state.enabled is None:
+                    status = 'unmanaged_park'
+                deadline = self._park_start(now, observed['startTime']).isoformat()
+        except (OSError, ValueError, TypeError, AttributeError, requests.RequestException) as exc:
+            logger.warning('Schedule health unavailable: %s', exc)
+            status = 'unknown'
+        return {
+            'schedule_status': status,
+            'desired_enabled': state.enabled if state else None,
+            'desired_amps': state.amps if state else None,
+            'schedule_pending': state.pending if state else False,
+            'schedule_confirmed_at': state.confirmed_at if state else None,
+            'park_window_at': deadline,
+            'park_window_due': bool(deadline and datetime.fromisoformat(deadline).timestamp()
+                                    <= now.timestamp()),
+            'charger_current_amps': amps,
+            'charger_enabled': amps >= self.AMPS_MIN if amps is not None else None,
+        }
