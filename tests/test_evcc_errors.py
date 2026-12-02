@@ -46,12 +46,14 @@ READ_FAILURES = [
 ])
 def test_failed_write_returns_502(client, server_gateway, path, body,
                                   payload, status):
+    if body == 'true':
+        server_gateway.set_schedules([existing_schedule(8, 360, 60)])
     server_gateway.set_response('SetChargingSchedule', payload, status_code=status)
 
     response = client.post(path, data=body)
 
     assert response.status_code == 502
-    assert 'not written' in response.get_json()['error']
+    assert 'confirmed' in response.get_json()['error']
 
 
 @pytest.mark.parametrize('path,body', [
@@ -60,6 +62,8 @@ def test_failed_write_returns_502(client, server_gateway, path, body,
     ('/charger/enable', 'false'),
 ])
 def test_successful_write_returns_204(client, server_gateway, path, body):
+    if body == 'true':
+        server_gateway.set_schedules([existing_schedule(8, 360, 60)])
     assert client.post(path, data=body).status_code == 204
     assert server_gateway.calls_for('SetChargingSchedule')
 

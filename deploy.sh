@@ -20,8 +20,8 @@
 #
 # Verification after restart (up to DEPLOY_TIMEOUT seconds, default 150):
 #   - the log shows "Starting Rivian EVCC Bridge" and no Traceback,
-#   - the window shifter's first tick succeeds ("disable window moved to ..."
-#     or "charging active"); a "will retry" is tolerated if a later tick
+#   - the window shifter's first tick succeeds ("check complete").
+#     A "will retry" is tolerated if a later tick
 #     succeeds within the timeout,
 #   - GET /health returns 200 with "stale": false.
 # If any of that fails, the previous commit is restored and the bridge
@@ -116,7 +116,7 @@ restart_and_verify() {
         fi
         grep -q 'Starting Rivian EVCC Bridge' <<<"$new_lines" || continue
         if [[ "$mode" == "deploy" ]] && \
-           ! grep -qE 'Window shifter: (disable window moved to|charging active)' <<<"$new_lines"; then
+           ! grep -qE 'Window shifter: check complete' <<<"$new_lines"; then
             continue
         fi
         tmp="$(mktemp)"
@@ -124,7 +124,8 @@ restart_and_verify() {
         body="$(cat "$tmp" 2>/dev/null || true)"; rm -f "$tmp"
         if [[ "$status" == "200" ]] && python3 -c '
 import json, sys
-sys.exit(0 if json.loads(sys.argv[1]).get("stale") is False else 1)' "$body" 2>/dev/null; then
+h = json.loads(sys.argv[1])
+sys.exit(0 if h.get("stale") is False and h.get("schedule_status", "ok") == "ok" else 1)' "$body" 2>/dev/null; then
             grep -E 'Starting Rivian|Window shifter|Applying|unchanged' <<<"$new_lines" \
                 | sed 's/^/    /'
             say "  ✓ /health 200, not stale"

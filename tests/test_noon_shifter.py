@@ -14,7 +14,7 @@ is charging behaviour.
 
 import pytest
 
-from conftest import existing_schedule
+from conftest import existing_schedule, freeze_clock
 
 pytestmark = [pytest.mark.charging, pytest.mark.baseline]
 
@@ -28,12 +28,19 @@ def run_shifter(server_module, monkeypatch):
     """Run `_noon_window_shifter` over a scripted sequence of clock readings.
 
     Each element of `ticks` is the local hour on one tick, or a (day, hour)
-    pair to cross midnight. The scripted clock is installed in BOTH server and
-    rivian_api: set_charge_amps(0) reads the hour itself to pick 06:00 or 18:00.
+    pair to cross midnight. The shifter and command path use the same clock in rivian_api.
     """
     from datetime import datetime
 
     import rivian_api
+
+    # These are maintenance tests for a location explicitly controlled by EVCC.
+    # Establish ownership of both parked settings via the real command path.
+    with monkeypatch.context() as setup:
+        for hour in (9, 13):
+            freeze_clock(setup, rivian_api, datetime(2026, 9, 5, hour))
+            assert server_module.rivian.enable_charging(False)
+    server_module.gateway.reset()
 
     def _run(ticks, day=6):
         stamps = [datetime(2026, 9, *(t if isinstance(t, tuple) else (day, t)), 0, 0)
@@ -53,7 +60,6 @@ def run_shifter(server_module, monkeypatch):
             except StopIteration:
                 raise _LoopFinished from None
 
-        monkeypatch.setattr(server_module, 'datetime', ScriptedDatetime)
         monkeypatch.setattr(rivian_api, 'datetime', ScriptedDatetime)
         monkeypatch.setattr(server_module.time, 'sleep', advance)
 
@@ -135,33 +141,35 @@ def test_window_flips_at_every_half_day(run_shifter, car_keeps_writes):
     assert written == [18 * 60, 6 * 60, 18 * 60, 6 * 60]
 
 
-def test_no_shift_while_charging_is_active(run_shifter, server_gateway):
+def test_no_shift_while_charging_is_active(run_shifter, server_gateway, server_module):
     """A live 24 h schedule must be left alone — the job only moves the window
     when charging is already off."""
-    server_gateway.set_schedules([existing_schedule(32)])
+    assert server_module.rivian.enable_charging(True)
+    server_gateway.reset()
 
     run_shifter([0, 1, 12, 13, 14])
 
     assert server_gateway.calls_for('SetChargingSchedule') == []
 
 
-def test_charging_active_is_checked_once_per_half_day(run_shifter, server_gateway):
+def test_charging_active_is_checked_once_per_half_day(run_shifter, server_gateway, server_module):
     """Once a half-day is settled, later ticks in it make no API calls."""
-    server_gateway.set_schedules([existing_schedule(32)])
+    assert server_module.rivian.enable_charging(True)
+    server_gateway.reset()
 
     run_shifter([12, 13, 14, 15])
 
     reads = server_gateway.calls_for('GetChargingSchedule')
-    assert len(reads) == 2      # one tick: get_schedules + get_current_amps
+    assert len(reads) == 1      # one decision snapshot
 
 
 def test_shift_happens_again_the_next_day(run_shifter, server_gateway):
     server_gateway.set_schedules(_window_at(18 * 60))
 
     run_shifter([12, 13])
-    run_shifter([12, 13], day=7)
+    run_shifter([0, 1, 12, 13], day=7)
 
-    assert len(server_gateway.schedules_written()) == 2
+    assert len(server_gateway.schedules_written()) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -293,5 +301,4 @@ def test_a_refused_write_is_retried(run_shifter, server_module, server_gateway):
     run_shifter([12, 13, 14])
 
     assert server_gateway.calls_for('SetChargingSchedule') == []
-    # get_schedules + get_current_amps + _apply_schedule's read, every tick
-    assert len(server_gateway.calls_for('GetChargingSchedule')) == 9
+    assert len(server_gateway.calls_for('GetChargingSchedule')) == 3

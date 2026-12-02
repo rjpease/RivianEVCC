@@ -105,6 +105,8 @@ def test_zero_is_the_only_value_that_disables(api, gateway, at_clock):
     assert gateway.last_schedule_written()['duration'] == 60
 
     api.set_charge_amps(1)
+    assert gateway.last_schedule_written()['duration'] == 60
+    api.enable_charging(True)
     assert gateway.last_schedule_written()['duration'] == 1440
 
 
@@ -150,15 +152,14 @@ def test_no_location_and_none_seen_refuses_the_write(api, gateway, at_clock, amp
 
 
 @pytest.mark.parametrize('amps', [0, 32])
-def test_failed_read_uses_the_last_known_location(api, gateway, at_clock, amps):
+def test_failed_read_never_writes_a_cached_location(api, gateway, at_clock, amps):
     at_clock(rivian_api, hour=9)
     _seen_home(api, gateway)
     gateway.set_response('GetChargingSchedule', '<html>rate limited</html>',
                          status_code=503)
 
-    api.set_charge_amps(amps)
-
-    assert gateway.last_schedule_written()['location'] == HOME
+    assert not api.set_charge_amps(amps)
+    assert gateway.schedules_written() == []
 
 
 def test_empty_schedule_list_uses_the_last_known_location(api, gateway, at_clock):
@@ -263,6 +264,8 @@ def test_disable_then_enable_round_trip(api, gateway, at_clock):
     assert gateway.last_schedule_written()['duration'] == 60
 
     api.set_charge_amps(24)
+    assert gateway.last_schedule_written()['duration'] == 60
+    api.enable_charging(True)
     written = gateway.last_schedule_written()
     assert written['duration'] == 1440
     assert written['amperage'] == 24
