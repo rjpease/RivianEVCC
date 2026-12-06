@@ -189,7 +189,7 @@ def test_config_coerces_numeric_strings(tmp_path):
 @pytest.mark.defect
 @pytest.mark.parametrize('payload,expected', [
     ({}, KeyError),
-    ({'rivian-user': 'a@b.invalid'}, KeyError),
+    # A missing 'rivian-pass' is valid since 2026-12-05 (no stored password).
     ({'rivian-user': 'a@b.invalid', 'rivian-pass': 'x', 'bridge-port': 'http'},
      ValueError),
 ])

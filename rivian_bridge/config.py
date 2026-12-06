@@ -6,7 +6,9 @@ class Config:
         with open(config_file) as f:
             data = json.load(f)
         self.rivian_user = data['rivian-user']
-        self.rivian_pass = data['rivian-pass']
+        # Optional. Leave it out (the default): an MFA account's password login
+        # can only end in a texted code, and a stored password is a secret on disk.
+        self.rivian_pass = data.get('rivian-pass') or ''
         # How often (seconds) to re-fetch vehicle data from Rivian API.
         # EVCC will also cache based on its own 'cache' setting.
         self.cache_ttl = int(data.get('cache-ttl-seconds', 300))

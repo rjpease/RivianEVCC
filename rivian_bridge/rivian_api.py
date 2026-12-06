@@ -210,6 +210,14 @@ class RivianAPI:
             if self._password_login_tried:
                 self.auth_state = 'failed'
                 return False
+            if not self.config.rivian_pass:
+                # No stored password (the normal setup): a re-auth is the
+                # owner's OTP script, never a login from here.
+                self.auth_state = 'needs_otp'
+                logger.error('Stored Rivian session rejected and no password is '
+                             'stored: run RivianSessionInitOTP.py. The bridge '
+                             'picks up the new session at its next refresh.')
+                return False
             self._password_login_tried = True
             logger.info('Stored session invalid — trying a password login (once)')
             result = self.init_session()
