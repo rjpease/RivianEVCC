@@ -5,11 +5,12 @@ save the session tokens to rivian-session.json.
 Usage:
     python RivianSessionInitOTP.py
 
-Reads credentials from config.json and writes session to rivian-session.json
+Reads the Rivian email from config.json, prompts for the password, and writes session to rivian-session.json
 (both expected in the same directory as this script, or in rivian_bridge/ if
 running inside the container).
 """
 
+import getpass
 import json
 import os
 import sys
@@ -44,7 +45,8 @@ def main():
     with open(CREDENTIALS_FILE) as f:
         config = json.load(f)
     username = config['rivian-user']
-    password = config['rivian-pass']
+    # config.json no longer stores the password (2026-12-05); ask for it.
+    password = config.get('rivian-pass') or getpass.getpass('Rivian password: ')
 
     # Step 1 — CSRF token
     print('Requesting CSRF token...')

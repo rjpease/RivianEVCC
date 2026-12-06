@@ -244,3 +244,31 @@ def test_window_shifter_waits_while_disconnected(server_factory, monkeypatch):
         server._noon_window_shifter()
 
     assert server.gateway.calls == []
+
+
+# ---------------------------------------------------------------------------
+# No stored password (2026-12-05): the normal setup
+# ---------------------------------------------------------------------------
+
+def _config_without_password(config_file):
+    data = json.loads(config_file.read_text())
+    data.pop('rivian-pass')
+    config_file.write_text(json.dumps(data))
+    return config_file
+
+
+def test_no_stored_password_never_attempts_a_login(gateway, config_file,
+                                                   session_file):
+    _reject_stored_session(gateway)
+    api = _api(_config_without_password(config_file), session_file)
+
+    assert api.auth_state == 'needs_otp'
+    assert gateway.calls_for('Login') == []
+
+
+def test_no_stored_password_still_uses_a_good_session(gateway, config_file,
+                                                      session_file):
+    api = _api(_config_without_password(config_file), session_file)
+
+    assert api.auth_state == 'ok'
+    assert gateway.calls_for('Login') == []

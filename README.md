@@ -58,12 +58,14 @@ cd ~/github/RivianEVCC
 cp rivian_bridge/config-example.json rivian_bridge/config.json
 ```
 
-Edit `rivian_bridge/config.json` with your Rivian email and password:
+Edit `rivian_bridge/config.json` with your Rivian email. Don't store your password
+there: `RivianSessionInitOTP.py` asks for it when you sign in, and on an MFA
+account the bridge could never finish a password login on its own anyway.
+Keep the file private with `chmod 600 rivian_bridge/config.json`.
 
 ```json
 {
     "rivian-user": "your-email@example.com",
-    "rivian-pass": "your-rivian-password",
     "cache-ttl-seconds": 300,
     "bridge-port": 7071
 }
