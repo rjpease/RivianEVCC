@@ -15,6 +15,7 @@ import time
 import pytest
 
 import rivian_api
+from conftest import existing_schedule
 
 pytestmark = [pytest.mark.baseline, pytest.mark.charging]
 
@@ -53,9 +54,10 @@ def test_schedule_access_waits_for_the_lock(api, gateway, at_clock, call):
 
 
 def test_nested_calls_do_not_deadlock(api, gateway, at_clock):
-    """enable_charging -> set_charge_amps -> _apply_schedule all take the lock."""
+    """An enable can finish its snapshot, mutation and readback on the same thread."""
     at_clock(rivian_api, hour=9)
 
+    gateway.set_schedules([existing_schedule(8, 360, 60)])
     done = run_in_thread(api.enable_charging, True)
 
     assert done.wait(2), 'enable_charging deadlocked on its own lock'

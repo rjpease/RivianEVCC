@@ -1,4 +1,5 @@
 import json
+from zoneinfo import ZoneInfo
 
 
 class Config:
@@ -12,5 +13,9 @@ class Config:
         # How often (seconds) to re-fetch vehicle data from Rivian API.
         # EVCC will also cache based on its own 'cache' setting.
         self.cache_ttl = int(data.get('cache-ttl-seconds', 300))
+        if self.cache_ttl <= 0:
+            raise ValueError('cache-ttl-seconds must be positive')
         # Port the HTTP bridge listens on
         self.port = int(data.get('bridge-port', 7071))
+        zone = data.get('schedule-timezone')
+        self.schedule_timezone = ZoneInfo(zone) if zone else None

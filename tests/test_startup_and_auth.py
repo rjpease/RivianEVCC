@@ -221,24 +221,14 @@ def test_refresher_keeps_trying_without_the_password(server_factory, monkeypatch
 
 
 def test_window_shifter_waits_while_disconnected(server_factory, monkeypatch):
-    from datetime import datetime
-
     server = server_factory(_rivian_down)
     server.gateway.reset()
-    ticks = iter([datetime(2026, 9, 6, h, 0) for h in (12, 13, 0)])
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls._now
+    ticks = iter(range(3))
 
     def sleep(_seconds):
-        try:
-            Clock._now = next(ticks)
-        except StopIteration:
-            raise _OneTick from None
+        if next(ticks, None) is None:
+            raise _OneTick
 
-    monkeypatch.setattr(server, 'datetime', Clock)
     monkeypatch.setattr(server.time, 'sleep', sleep)
     with pytest.raises(_OneTick):
         server._noon_window_shifter()

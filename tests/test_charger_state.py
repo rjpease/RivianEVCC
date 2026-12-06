@@ -37,14 +37,14 @@ def test_no_schedules_reads_as_zero(api, gateway):
 
 
 @pytest.mark.charging
-def test_only_the_first_schedule_is_consulted(api, gateway):
-    """The bridge owns slot 0; anything after it is ignored (finding E-005)."""
+def test_multiple_unbound_entries_are_ambiguous(api, gateway):
+    """Selecting the first entry could target the wrong schedule."""
     gateway.set_schedules([
         existing_schedule(16),
         existing_schedule(48),
     ])
 
-    assert api.get_current_amps() == 16
+    assert api.read_current_amps() is None
 
 
 # ---------------------------------------------------------------------------
