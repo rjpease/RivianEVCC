@@ -264,6 +264,10 @@ A changed schedule returns HTTP 204 after Rivian replies with explicit success a
 
 `/health` exposes `desired_enabled`, `desired_amps`, the observed `charger_enabled` and `charger_current_amps`, and the vehicle's `rivian_charging_status` with its source `charger_status_timestamp`. A vehicle may be enabled while unplugged or at its charge limit. Monitor `schedule_status` for `unknown`, `pending`, `drift`, or `unmanaged_park`. `schedule_confirmed_at` records the last confirmed change and `park_window_at` is the observed parked hour, or the last confirmed deadline while reads fail. `park_window_due` indicates that the reported deadline has arrived. The existing `stale` field tracks the age of the last successful telemetry fetch.
 
+### Ignored starts
+
+A schedule write normally starts a plugged-in car within 1–5 minutes, but a sleeping car can miss it for an hour or more. If the bridge switched charging from off to on, the car is plugged in, and it has not charged since, the background refresh re-sends the schedule with the amperage moved by 1 A (an identical write would be skipped). It waits 10 minutes, then nudges at most 3 times, 15 minutes apart, alternating between the rate and 1 A below it (above it at 8 A). Once the car charges, the rate is put back. A car that charged and then stopped at its own limit is never nudged. `/health` reports `start_ignored_minutes` and `start_nudges`.
+
 ## EVCC status codes
 
 | Rivian charger state                  | Bridge returns | Meaning           |

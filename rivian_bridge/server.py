@@ -141,6 +141,8 @@ def _background_refresher():
                     ok = rivian.refresh()
                 if ok:
                     _last_refresh = time.time()
+                    if rivian.nudge_if_ignored() is False:
+                        logger.error('Nudge: schedule write failed')
             except Exception as e:
                 logger.error('Background refresh failed: %s', e)
 
@@ -331,6 +333,8 @@ def health():
         'rivian_charging_status': rivian.charging_status,
         'auth': rivian.auth_state,
         'charger_status_timestamp': rivian.charger_status_timestamp,
+        'start_ignored_minutes': int(rivian.start_ignored_seconds() // 60),
+        'start_nudges': rivian.nudges,
         **schedule,
         'last_refresh_ago_seconds': round(_data_age()),
         'stale_after_seconds': STALE_AFTER,

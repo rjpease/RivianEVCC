@@ -38,6 +38,16 @@ class RivianAPI:
     # Rivian charger status values
     STATUS_CONNECTED_CHARGING = 'chrgr_sts_connected_charging'
     STATUS_CONNECTED_NO_CHARGE = 'chrgr_sts_connected_no_chrg'
+    STATUS_CONNECTED_NOT_CHARGING = 'chrgr_sts_connected_not_charging'
+
+    # Ignored-start nudge. A schedule write normally starts a plugged-in car in
+    # 1-5 min, but a sleeping car can miss it for an hour or more (2026-12-10,
+    # 2026-12-14: 64 min each). If the car is plugged in, the bridge enabled
+    # charging, and the car has not charged since, rewrite the schedule with
+    # the amperage moved by 1 A (an identical write is skipped as unchanged).
+    NUDGE_AFTER_S = 600
+    NUDGE_GAP_S = 900
+    NUDGE_MAX = 3
 
     def __init__(self, config, session_file='rivian-session.json'):
         self.config = config
@@ -70,6 +80,14 @@ class RivianAPI:
         self.charger_status_timestamp = None
         self._check_after = 0
         self._checked_half_day = None
+
+        # Ignored-start tracking (monotonic seconds; reset on each enable).
+        self.enabled_at = None
+        self.connected_at = None
+        self.charged_since_enable = False
+        self.nudges = 0
+        self.last_nudge_at = None
+        self._nudge_base = None
 
         # Cached vehicle state (populated by refresh())
         self.charging_status = None
@@ -324,7 +342,12 @@ class RivianAPI:
 
         status = state['chargerStatus']
         self.battery_level = state['batteryLevel']['value']
+        was_connected = self._connected(self.charging_status)
         self.charging_status = status['value']
+        if self._connected(self.charging_status) and not was_connected:
+            self.connected_at = monotonic()
+        if self.charging_status == self.STATUS_CONNECTED_CHARGING:
+            self.charged_since_enable = True
         self.charger_status_timestamp = status.get('timeStamp')
 
         dte = state.get('distanceToEmpty')
@@ -336,6 +359,11 @@ class RivianAPI:
         self.auth_state = 'ok'
         return True
 
+    @classmethod
+    def _connected(cls, status):
+        return status in (cls.STATUS_CONNECTED_CHARGING, cls.STATUS_CONNECTED_NO_CHARGE,
+                          cls.STATUS_CONNECTED_NOT_CHARGING)
+
     def get_soc(self):
         return self.battery_level
 
@@ -345,7 +373,7 @@ class RivianAPI:
             return 'C'
         if self.charging_status in (
             self.STATUS_CONNECTED_NO_CHARGE,
-            'chrgr_sts_connected_not_charging',
+            self.STATUS_CONNECTED_NOT_CHARGING,
         ):
             return 'B'
         return 'A'
@@ -563,7 +591,62 @@ class RivianAPI:
             # the first staged limit. EVCC can now issue only a current setter.
             state.enabled = True
             state.pending = True
-        return self._sync(state, schedules, observed, self.schedule_now(), explicit=True, force=force)
+        ok = self._sync(state, schedules, observed, self.schedule_now(), explicit=True, force=force)
+        if ok and state.enabled is False:
+            self.enabled_at = None
+            self._nudge_base = None
+        elif ok and state.enabled and not self._amps(observed):
+            # Off -> on: the car should start within minutes from here.
+            self.enabled_at = monotonic()
+            self.charged_since_enable = False
+            self.nudges = 0
+            self.last_nudge_at = None
+            self._nudge_base = None
+        return ok
+
+    def start_ignored_seconds(self):
+        """Seconds the car has sat plugged in and not charging since the bridge
+        enabled charging, or 0 if that is not the situation."""
+        if (self.enabled_at is None or self.charged_since_enable
+                or self.charging_status not in (self.STATUS_CONNECTED_NO_CHARGE,
+                                                self.STATUS_CONNECTED_NOT_CHARGING)):
+            return 0
+        return max(0, monotonic() - max(self.enabled_at, self.connected_at or 0))
+
+    @_schedule_locked
+    def nudge_if_ignored(self):
+        """Re-send the schedule (amperage +-1 A) when a start is being ignored;
+        put the amperage back once the car charges. True after a write, None if
+        nothing was due, False if a write failed."""
+        if self._nudge_base is not None and self.charged_since_enable:
+            state = self._state()
+            base, self._nudge_base = self._nudge_base, None
+            if state and state.enabled and state.amps != base:
+                logger.info('Nudge: car is charging - amperage back to %d A', base)
+                return self._command(amps=base)
+            return None
+        ignored = self.start_ignored_seconds()
+        if (ignored < self.NUDGE_AFTER_S or self.nudges >= self.NUDGE_MAX
+                or (self.last_nudge_at is not None
+                    and monotonic() - self.last_nudge_at < self.NUDGE_GAP_S)):
+            return None
+        state = self._state()
+        if not state or not state.enabled:
+            self.enabled_at = None
+            return None
+        if self._nudge_base is None:
+            self._nudge_base = state.amps
+        base = self._nudge_base
+        if state.amps == base:
+            amps = base - 1 if base > self.AMPS_MIN else base + 1
+        else:
+            amps = base
+        self.nudges += 1
+        self.last_nudge_at = monotonic()
+        logger.warning('Nudge %d/%d: car plugged in but not charging %d min after enable - '
+                       're-sending the schedule at %d A', self.nudges, self.NUDGE_MAX,
+                       ignored // 60, amps)
+        return self._command(amps=amps)
 
     def enable_charging(self, enabled):
         return self._command(enabled=enabled)
