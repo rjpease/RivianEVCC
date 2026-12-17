@@ -93,6 +93,11 @@ class RivianAPI:
         self.charging_status = None
         self.battery_level = None
         self.distance_to_empty_km = None
+        # Rivian Service Mode ('on' from vehicleState.serviceMode). While it is
+        # on, Rivian withholds batteryLevel and chargerStatus, so refreshes come
+        # back empty and the data goes stale with a perfectly good session.
+        self.service_mode = False
+        self.service_mode_since = None
 
         self.login()
 
@@ -320,6 +325,7 @@ class RivianAPI:
                 "batteryLevel { __typename timeStamp value } "
                 "chargerStatus { __typename timeStamp value } "
                 "distanceToEmpty { __typename timeStamp value } "
+                "serviceMode { __typename timeStamp value } "
                 "} }"
             )
         })
@@ -335,6 +341,11 @@ class RivianAPI:
         # GraphQL errors (e.g. UNAUTHENTICATED) can arrive as HTTP 200 with
         # data: null (C-002).
         state = ((resp.json() or {}).get('data') or {}).get('vehicleState') or {}
+        self._note_service_mode(state.get('serviceMode'))
+        if state.get('chargerStatus') is None and self.service_mode:
+            logger.info('Vehicle in Service Mode since %s: Rivian withholds battery '
+                        'and charger state until it ends', self.service_mode_since)
+            return False
         if state.get('chargerStatus') is None:
             logger.warning('Vehicle state missing — session expired, API error '
                            'or service mode: %s', resp.text[:300])
@@ -358,6 +369,20 @@ class RivianAPI:
                     self.charging_status, self.battery_level, self.distance_to_empty_km)
         self.auth_state = 'ok'
         return True
+
+    def _note_service_mode(self, field):
+        """Track vehicleState.serviceMode. A missing field leaves it unchanged."""
+        if not isinstance(field, dict) or field.get('value') is None:
+            return
+        on = field['value'] == 'on'
+        if on and not self.service_mode:
+            self.service_mode_since = field.get('timeStamp')
+            logger.warning('Vehicle entered Service Mode (Rivian timestamp %s)',
+                           self.service_mode_since)
+        elif self.service_mode and not on:
+            logger.info('Vehicle left Service Mode')
+            self.service_mode_since = None
+        self.service_mode = on
 
     @classmethod
     def _connected(cls, status):

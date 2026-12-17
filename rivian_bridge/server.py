@@ -108,12 +108,21 @@ def _is_stale():
 
 def _stale_response():
     age = round(_data_age())
-    logger.warning(
-        'Refusing request: vehicle data is %ds old (limit %ds). The Rivian '
-        'session has probably expired - re-run RivianSessionInitOTP.py.',
-        age, STALE_AFTER)
+    if rivian.service_mode:
+        # Not an auth problem: Rivian withholds vehicle state in Service Mode.
+        logger.warning(
+            'Refusing request: vehicle data is %ds old (limit %ds). The vehicle '
+            'is in Service Mode, so Rivian sends no battery or charger state.',
+            age, STALE_AFTER)
+        error = 'Rivian data stale - vehicle in Service Mode'
+    else:
+        logger.warning(
+            'Refusing request: vehicle data is %ds old (limit %ds). The Rivian '
+            'session has probably expired - re-run RivianSessionInitOTP.py.',
+            age, STALE_AFTER)
+        error = 'Rivian data stale - session probably expired'
     return jsonify({
-        'error': 'Rivian data stale - session probably expired',
+        'error': error,
         'last_refresh_ago_seconds': age,
         'stale_after_seconds': STALE_AFTER,
     }), 503
@@ -324,9 +333,16 @@ def set_charger_current():
 @app.get('/health')
 def health():
     schedule = rivian.schedule_health()
+    stale = _is_stale()
+    if stale:
+        status = 'service_mode' if rivian.service_mode else 'stale'
+    else:
+        status = schedule['schedule_status']
     return jsonify({
-        'status': 'stale' if _is_stale() else schedule['schedule_status'],
-        'stale': _is_stale(),
+        'status': status,
+        'stale': stale,
+        'service_mode': bool(rivian.service_mode),
+        'service_mode_since': rivian.service_mode_since,
         'soc': rivian.get_soc(),
         'evcc_status': rivian.get_evcc_status(),
         'range_km': rivian.get_range_km(),
